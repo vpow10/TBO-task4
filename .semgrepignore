@@ -1,0 +1,4 @@
+# Third-party front-end libraries copied into the repo (Bootstrap, Font Awesome,
+# jQuery, jquery-mask). They are not our code, and scanning them only adds noise
+# (e.g. ReDoS warnings inside Bootstrap). Their known CVEs are an SCA concern.
+src/main/resources/static/vendors/
