@@ -1,0 +1,136 @@
+name: Security Scan
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+# Least privilege: read the code, write results to the Security tab.
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # SCA / container scan: build the image and scan OS packages + Java libraries.
+  # ---------------------------------------------------------------------------
+  trivy:
+    name: Trivy (container image)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to code scanning
+      actions: read
+    env:
+      IMAGE: myapp:${{ github.sha }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build Docker image
+        run: docker build -t "$IMAGE" .
+
+      # Full report for code scanning (all severities, never fails the job).
+      - name: Trivy scan - SARIF report
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          vuln-type: os,library
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: "0"
+
+      # Same full report as a human-readable table, kept as a build artifact.
+      - name: Trivy scan - table report
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          vuln-type: os,library
+          format: table
+          output: trivy-report.txt
+          exit-code: "0"
+          skip-setup-trivy: true
+
+      - name: Upload Trivy SARIF to code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy
+
+      - name: Upload Trivy reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-reports
+          path: |
+            trivy-results.sarif
+            trivy-report.txt
+
+      # Security gate: fail the job on CRITICAL or HIGH findings.
+      - name: Trivy gate - fail on CRITICAL/HIGH
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          format: table
+          exit-code: "1"
+          skip-setup-trivy: true
+
+  # ---------------------------------------------------------------------------
+  # SAST: static analysis of our own source code (vendored libs excluded via
+  # .semgrepignore).
+  # ---------------------------------------------------------------------------
+  semgrep:
+    name: Semgrep (SAST)
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep:1.187.0@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to code scanning
+      actions: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Full report in all formats; the gate below decides pass/fail.
+      - name: Run Semgrep SAST
+        run: |
+          semgrep scan \
+            --config p/security-audit \
+            --config p/java \
+            --config p/dockerfile \
+            --config p/secrets \
+            --metrics off \
+            --sarif-output=semgrep.sarif \
+            --json-output=semgrep.json \
+            --text
+
+      - name: Upload Semgrep SARIF to code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+      - name: Upload Semgrep reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semgrep-reports
+          path: |
+            semgrep.sarif
+            semgrep.json
+
+      # Security gate: fail the job on ERROR-severity findings.
+      - name: Semgrep gate - fail on ERROR
+        run: |
+          count=$(jq '[.results[] | select(.extra.severity == "ERROR")] | length' semgrep.json)
+          echo "Semgrep ERROR-severity findings: $count"
+          if [ "$count" -gt 0 ]; then
+            jq -r '.results[] | select(.extra.severity == "ERROR") | "::error file=\(.path),line=\(.start.line)::\(.check_id)"' semgrep.json
+            exit 1
+          fi
